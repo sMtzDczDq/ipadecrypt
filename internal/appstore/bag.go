@@ -7,37 +7,97 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	apphttp "github.com/londek/ipadecrypt/internal/apphttp"
 )
 
+// bagResult accepts both bag layouts: endpoints wrapped in urlBag, and the
+// top-level keys the direct (ix=6) bag returns.
 type bagResult struct {
-	URLBag struct {
-		AuthEndpoint         string `plist:"authenticateAccount,omitempty"`
-		UpdateProduct        string `plist:"updateProduct,omitempty"`
-		SAPSetupEndpoint     string `plist:"sign-sap-setup,omitempty"`
-		SAPSetupCertEndpoint string `plist:"sign-sap-setup-cert,omitempty"`
-		SAPVersion           string `plist:"sign-sap-version,omitempty"`
-	} `plist:"urlBag,omitempty"`
-	AuthEndpoint string `plist:"authenticateAccount,omitempty"`
+	URLBag               urlBag `plist:"urlBag,omitempty"`
+	AuthEndpoint         string `plist:"authenticateAccount,omitempty"`
+	EntDownloadEndpoint  string `plist:"volumeStoreDownloadProduct,omitempty"`
+	RedownloadEndpoint   string `plist:"redownloadProduct,omitempty"`
+	UpdateEndpoint       string `plist:"updateProduct,omitempty"`
+	SAPSetupEndpoint     string `plist:"sign-sap-setup,omitempty"`
+	SAPSetupCertEndpoint string `plist:"sign-sap-setup-cert,omitempty"`
+	SAPVersion           string `plist:"sign-sap-version,omitempty"`
+}
+
+type urlBag struct {
+	AuthEndpoint         string `plist:"authenticateAccount,omitempty"`
+	EntDownloadEndpoint  string `plist:"volumeStoreDownloadProduct,omitempty"`
+	RedownloadEndpoint   string `plist:"redownloadProduct,omitempty"`
+	UpdateEndpoint       string `plist:"updateProduct,omitempty"`
+	SAPSetupEndpoint     string `plist:"sign-sap-setup,omitempty"`
+	SAPSetupCertEndpoint string `plist:"sign-sap-setup-cert,omitempty"`
+	SAPVersion           string `plist:"sign-sap-version,omitempty"`
+}
+
+// fetchURLBag fetches the raw App Store bag.xml. The download fallback
+// endpoints it carries do not need the authenticate-specific SAP validation,
+// so this is kept separate from bag() and reused by the download chain.
+func (c *Client) fetchURLBag() (urlBag, error) {
+	g, err := guid()
+	if err != nil {
+		return urlBag{}, err
+	}
+
+	bagURL := fmt.Sprintf("https://%s%s?ix=6&guid=%s", initDomain, initPath, g)
+
+	client := apphttp.NewClient[bagResult](apphttp.Args{CookieJar: c.jar, Timeout: apphttp.DefaultAuthenticationTimeout, Executor: c.backend.Client("bag-direct")})
+
+	res, err := client.Send(apphttp.Request{
+		Method: http.MethodGet,
+		URL:    bagURL,
+		Headers: map[string]string{
+			"Accept":     "application/xml",
+			"User-Agent": storeUserAgent,
+		},
+		ResponseFormat: apphttp.ResponseFormatXML,
+	})
+	if err != nil {
+		return urlBag{}, fmt.Errorf("bag: %w", err)
+	}
+
+	if res.StatusCode != http.StatusOK {
+		return urlBag{}, fmt.Errorf("bag: status %d", res.StatusCode)
+	}
+
+	out := res.Data
+	if out.URLBag != (urlBag{}) {
+		return out.URLBag, nil
+	}
+
+	return urlBag{
+		AuthEndpoint:         out.AuthEndpoint,
+		EntDownloadEndpoint:  out.EntDownloadEndpoint,
+		RedownloadEndpoint:   out.RedownloadEndpoint,
+		UpdateEndpoint:       out.UpdateEndpoint,
+		SAPSetupEndpoint:     out.SAPSetupEndpoint,
+		SAPSetupCertEndpoint: out.SAPSetupCertEndpoint,
+		SAPVersion:           out.SAPVersion,
+	}, nil
 }
 
 // bag fetches the App Store bag.xml and returns the current SAP signing config:
 // the authenticate endpoint to sign against plus the setup/certificate endpoints
 // and version used to establish the machine-signing session during Login.
 func (c *Client) bag() (SAPConfig, error) {
-	out, err := c.fetchBag()
+	out, err := c.fetchURLBag()
 	if err != nil {
 		return SAPConfig{}, err
 	}
 
 	config := SAPConfig{
-		AuthEndpoint:   out.URLBag.AuthEndpoint,
-		SetupURL:       out.URLBag.SAPSetupEndpoint,
-		CertificateURL: out.URLBag.SAPSetupCertEndpoint,
+		AuthEndpoint:   out.AuthEndpoint,
+		SetupURL:       out.SAPSetupEndpoint,
+		CertificateURL: out.SAPSetupCertEndpoint,
 	}
 
-	version, err := strconv.ParseUint(out.URLBag.SAPVersion, 10, 32)
+	version, err := strconv.ParseUint(out.SAPVersion, 10, 32)
 	if err != nil {
-		return SAPConfig{}, fmt.Errorf("bag: invalid SAP version %q: %w", out.URLBag.SAPVersion, err)
+		return SAPConfig{}, fmt.Errorf("bag: invalid SAP version %q: %w", out.SAPVersion, err)
 	}
 
 	config.Version = uint32(version)
@@ -46,48 +106,20 @@ func (c *Client) bag() (SAPConfig, error) {
 		return SAPConfig{}, fmt.Errorf("bag: %w", err)
 	}
 
+	authEndpoint, err := url.Parse(config.AuthEndpoint)
+	if err != nil {
+		return SAPConfig{}, fmt.Errorf("bag: parse authentication endpoint: %w", err)
+	}
+
+	// The legacy bare MZFinance path returns unusable responses (204/301/HTML);
+	// Apple only answers it on the slashed path. The native endpoint keeps its own.
+	if strings.HasSuffix(strings.ToLower(authEndpoint.Hostname()), "buy."+iTunesDomain) {
+		authEndpoint.Path = PrivateAppStoreAPIPathAuth + "/"
+	}
+
+	config.AuthEndpoint = authEndpoint.String()
+
 	return config, nil
-}
-
-// fetchBag fetches and decodes the App Store bag.xml without the SAP-specific
-// validation that bag() applies, so download fallbacks can read the download
-// endpoints exactly as Login reads the auth endpoints.
-func (c *Client) fetchBag() (bagResult, error) {
-	g, err := guid()
-	if err != nil {
-		return bagResult{}, err
-	}
-
-	url := fmt.Sprintf("https://%s%s?guid=%s", initDomain, initPath, g)
-
-	var out bagResult
-
-	res, err := c.send(http.MethodGet, url, map[string]string{"Accept": "application/xml"}, nil, nil, formatXML, &out)
-	if err != nil {
-		return bagResult{}, fmt.Errorf("bag: %w", err)
-	}
-
-	if res.StatusCode != http.StatusOK {
-		return bagResult{}, fmt.Errorf("bag: status %d", res.StatusCode)
-	}
-
-	return out, nil
-}
-
-// updateProductEndpoint returns the updateProduct endpoint advertised in the
-// bag. The legacy download endpoint no longer returns packages published on or
-// after 2026-09-01; those are only served by this endpoint.
-func (c *Client) updateProductEndpoint() (string, error) {
-	out, err := c.fetchBag()
-	if err != nil {
-		return "", err
-	}
-
-	if ep := out.URLBag.UpdateProduct; ep != "" {
-		return ep, nil
-	}
-
-	return "", errors.New("bag: no updateProduct endpoint")
 }
 
 // validateSAPConfig checks that the SAP endpoints are well-formed HTTPS URLs,
@@ -98,13 +130,18 @@ func validateSAPConfig(config SAPConfig) error {
 		return err
 	}
 
-	for name, endpoint := range map[string]string{
-		"SAP setup":      config.SetupURL,
-		"SAP setup cert": config.CertificateURL,
-	} {
-		parsed, err := url.ParseRequestURI(endpoint)
+	endpoints := []struct {
+		name string
+		url  string
+	}{
+		{name: "SAP setup", url: config.SetupURL},
+		{name: "SAP setup cert", url: config.CertificateURL},
+	}
+
+	for _, endpoint := range endpoints {
+		parsed, err := url.ParseRequestURI(endpoint.url)
 		if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-			return fmt.Errorf("invalid %s endpoint %q", name, endpoint)
+			return fmt.Errorf("invalid %s endpoint %q", endpoint.name, endpoint.url)
 		}
 	}
 
@@ -116,20 +153,31 @@ func validateSAPConfig(config SAPConfig) error {
 }
 
 // validateAuthenticationEndpoint ensures the authenticate endpoint is the signed
-// MZFinance authenticate path, optionally on a per-pod buy subdomain.
+// MZFinance authenticate path, optionally on a per-pod buy subdomain, or the
+// native authenticate endpoint.
 func validateAuthenticationEndpoint(endpoint string) error {
-	parsed, err := url.ParseRequestURI(endpoint)
-	if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
-		return fmt.Errorf("invalid authentication endpoint %q", endpoint)
+	parsed, err := url.Parse(endpoint)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil ||
+		parsed.Fragment != "" || parsed.RawPath != "" || (parsed.Port() != "" && parsed.Port() != "443") {
+		return errors.New("invalid authentication endpoint")
 	}
 
 	host := strings.ToLower(parsed.Hostname())
-	if host != "buy."+iTunesDomain && !strings.HasSuffix(host, "-buy."+iTunesDomain) {
-		return fmt.Errorf("unsupported authentication endpoint %q", endpoint)
+	if host == PrivateAuthDomain {
+		switch parsed.Path {
+		case PrivateAuthPathNative, PrivateAuthPathNative + "/", PrivateAuthPathNative + "/fast", PrivateAuthPathNative + "/fast/":
+			return nil
+		}
+
+		return errors.New("unsupported authentication endpoint")
 	}
 
-	if parsed.Path != PrivateAppStoreAPIPathAuth {
-		return fmt.Errorf("unsupported authentication endpoint %q", endpoint)
+	if host != "buy."+iTunesDomain && !strings.HasSuffix(host, "-buy."+iTunesDomain) {
+		return errors.New("unsupported authentication endpoint")
+	}
+
+	if parsed.Path != PrivateAppStoreAPIPathAuth && parsed.Path != PrivateAppStoreAPIPathAuth+"/" {
+		return errors.New("unsupported authentication endpoint")
 	}
 
 	return nil

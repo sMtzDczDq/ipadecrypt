@@ -34,15 +34,15 @@ func (r VerifyResult) OK() bool {
 
 // Verify scans every Mach-O in the decrypted output IPA, asserting
 // cryptid==0 and that the FairPlay crypt region isn't a zero-fill (a
-// signal that helper decrypt-on-fault never actually fired). When
+// signal that decryption produced no plaintext). When
 // sourceIPA is non-empty, each output is also byte-compared against
 // its source slice outside the cryptid byte and the encrypted region,
 // catching cryptid-zeroed-without-decrypting and any out-of-band byte
 // corruption. When skipAppex is true, entries under Payload/<App>.app
-// /PlugIns/ are ignored - the helper left them encrypted on purpose.
+// /PlugIns/ are ignored - decryption left them encrypted on purpose.
 //
-// Output is THIN - helper drops fat siblings - so each output entry
-// maps to one specific slice in a (possibly fat) source.
+// A decrypted binary comes out thin - fat siblings are dropped - so each
+// such output entry maps to one specific slice of a (possibly fat) source.
 func Verify(outputIPA, sourceIPA string, skipAppex bool) (VerifyResult, error) {
 	var res VerifyResult
 
@@ -139,22 +139,33 @@ func Verify(outputIPA, sourceIPA string, skipAppex bool) (VerifyResult, error) {
 	return res, nil
 }
 
+// cryptZeroed reports whether any encrypted slice's crypt region is an
+// all-zero fill - the signal that decryption produced no plaintext. Handles
+// both thin and fat (in-place) output.
 func cryptZeroed(data []byte) bool {
-	if len(data) < 4 {
+	slices, err := macho.FatSlices(data)
+	if err != nil {
 		return false
 	}
 
-	m := binary.LittleEndian.Uint32(data[:4])
-	if m != macho.MagicLE && m != macho.Magic64LE {
-		return false
+	for _, s := range slices {
+		slice := data[s.Offset : s.Offset+s.Size]
+
+		info, err := macho.ReadEncryptionInfo(slice)
+		if err != nil || info.CryptSize == 0 {
+			continue
+		}
+
+		if s.Offset+info.CryptOff+info.CryptSize > uint64(len(data)) {
+			continue
+		}
+
+		if isAllZero(slice[info.CryptOff : info.CryptOff+info.CryptSize]) {
+			return true
+		}
 	}
 
-	info, err := macho.ReadEncryptionInfo(data)
-	if err != nil || info.CryptSize == 0 {
-		return false
-	}
-
-	return isAllZero(data[info.CryptOff : info.CryptOff+info.CryptSize])
+	return false
 }
 
 // readMachO returns the file's bytes if it begins with a Mach-O / fat magic.
@@ -181,99 +192,71 @@ func readMachO(f *zip.File) ([]byte, bool, error) {
 
 // compareMachOSlice returns "" when the output is consistent with the
 // source. Two cases:
-//   - Output fat → helper didn't touch (no FairPlay slice); must match
-//     source verbatim.
-//   - Output thin → helper decrypted one slice and dropped fat siblings;
-//     pick the matching cputype slice in source and byte-compare outside
-//     the encrypted region + cryptid byte.
+//   - Output fat → nothing decrypted it; must match source verbatim.
+//   - Output thin → a decrypted slice whose fat siblings were dropped (or a
+//     thin passthrough); pick the matching cputype slice in source, which
+//     must be equal everywhere except the cryptid word (zeroed) and the
+//     crypt bytes (plaintext).
 func compareMachOSlice(outData, srcData []byte) string {
-	if len(outData) < 4 {
-		return "output too short"
-	}
+	srcSlice := srcData
 
-	outMagic := binary.LittleEndian.Uint32(outData[:4])
-	outIsFat := outMagic == macho.FatMagic || outMagic == macho.FatCigam ||
-		outMagic == macho.FatMagic64 || outMagic == macho.FatCigam64
-
-	if outIsFat {
-		if !bytes.Equal(outData, srcData) {
-			return "fat passthrough differs from source"
+	if !macho.IsFat(outData) {
+		outSlices, err := macho.FatSlices(outData)
+		if err != nil {
+			return "parse output: " + err.Error()
 		}
 
-		return ""
-	}
-
-	outCpu, outSub, err := macho.ReadThinCpu(outData)
-	if err != nil {
-		return "parse output cpu: " + err.Error()
-	}
-
-	srcSlice, err := macho.PickSlice(srcData, outCpu, outSub)
-	if err != nil {
-		return "match source slice: " + err.Error()
-	}
-
-	outCrypt, err := macho.ReadEncryptionInfo(outData)
-	if err != nil {
-		// No LC_ENCRYPTION_INFO in output - slice was never encrypted.
-		// Direct compare without the cryptid/cryptoff skip.
-		if bytes.Equal(outData, srcSlice) {
-			return ""
+		srcSlice, err = macho.PickSlice(srcData, outSlices[0].Cpu, outSlices[0].Sub)
+		if err != nil {
+			return "match source slice: " + err.Error()
 		}
-
-		return "thin passthrough differs from source slice"
-	}
-
-	srcCrypt, err := macho.ReadEncryptionInfo(srcSlice)
-	if err != nil {
-		return "parse source LC_ENCRYPTION_INFO: " + err.Error()
-	}
-
-	// Helper only patches cryptid and decrypts bytes - never moves
-	// cryptoff or cryptsize.
-	if outCrypt.CryptOff != srcCrypt.CryptOff ||
-		outCrypt.CryptSize != srcCrypt.CryptSize {
-		return fmt.Sprintf(
-			"cryptoff/cryptsize moved: output=(%d,%d) source=(%d,%d)",
-			outCrypt.CryptOff, outCrypt.CryptSize,
-			srcCrypt.CryptOff, srcCrypt.CryptSize,
-		)
 	}
 
 	if len(outData) != len(srcSlice) {
 		return fmt.Sprintf("size differs: output=%d source=%d", len(outData), len(srcSlice))
 	}
 
-	cryptidEnd := outCrypt.CryptidOffset + 4
-	cryptEnd := outCrypt.CryptOff + outCrypt.CryptSize
+	// Nothing FairPlay-encrypted in the source → nothing should have changed.
+	srcCrypt, err := macho.ReadEncryptionInfo(srcSlice)
+	if err != nil || srcCrypt.Cryptid == 0 {
+		if bytes.Equal(outData, srcSlice) {
+			return ""
+		}
 
-	if !bytes.Equal(outData[:outCrypt.CryptidOffset], srcSlice[:outCrypt.CryptidOffset]) {
-		return "header diff before cryptid"
+		return "output differs from unencrypted source"
 	}
 
-	if !bytes.Equal(outData[cryptidEnd:outCrypt.CryptOff], srcSlice[cryptidEnd:outCrypt.CryptOff]) {
-		return "header/load-commands diff between cryptid and cryptoff"
+	cryptidOff := srcCrypt.CryptidOffset
+	cryptStart := srcCrypt.CryptOff
+	cryptEnd := cryptStart + srcCrypt.CryptSize
+
+	if cryptEnd > uint64(len(outData)) {
+		return "crypt region exceeds file"
 	}
 
-	if cryptEnd < uint64(len(outData)) &&
-		!bytes.Equal(outData[cryptEnd:], srcSlice[cryptEnd:]) {
-		return "diff after encrypted region (LINKEDIT/etc)"
+	if !bytes.Equal(outData[:cryptidOff], srcSlice[:cryptidOff]) {
+		return "bytes before cryptid differ"
 	}
 
-	outCryptBytes := outData[outCrypt.CryptOff:cryptEnd]
-	srcCryptBytes := srcSlice[srcCrypt.CryptOff : srcCrypt.CryptOff+srcCrypt.CryptSize]
-
-	// Source already plaintext: bytes must match verbatim, and the
-	// "decrypt bailed" heuristics below would false-flag.
-	if srcCrypt.Cryptid == 0 {
-		return ""
+	if binary.LittleEndian.Uint32(outData[cryptidOff:cryptidOff+4]) != 0 {
+		return "cryptid not zeroed"
 	}
 
-	if isAllZero(outCryptBytes) {
-		return "crypt region is all zeros (FairPlay decrypt-on-fault never fired in target)"
+	if !bytes.Equal(outData[cryptidOff+4:cryptStart], srcSlice[cryptidOff+4:cryptStart]) {
+		return "load-commands between cryptid and cryptoff differ"
 	}
 
-	if bytes.Equal(outCryptBytes, srcCryptBytes) {
+	if !bytes.Equal(outData[cryptEnd:], srcSlice[cryptEnd:]) {
+		return "bytes after encrypted region differ (LINKEDIT/etc)"
+	}
+
+	outCrypt := outData[cryptStart:cryptEnd]
+
+	if isAllZero(outCrypt) {
+		return "crypt region is all zeros (decrypt produced no plaintext)"
+	}
+
+	if bytes.Equal(outCrypt, srcSlice[cryptStart:cryptEnd]) {
 		return "crypt region byte-equal to source ciphertext (cryptid zeroed without decrypting)"
 	}
 

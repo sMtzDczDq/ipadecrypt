@@ -45,7 +45,7 @@ func versionsHandler(cmd *cobra.Command, args []string) {
 		return
 	}
 
-	upd := updater.Start(context.Background(), Version, cfg)
+	upd := updater.Start(context.Background(), resolveVersion(), cfg)
 	defer upd.Wait()
 
 	target, err := parseVersionsArg(args[0])
@@ -86,7 +86,7 @@ func versionsHandler(cmd *cobra.Command, args []string) {
 		live.Spin("resolving bundleId %s", target.bundleId)
 	}
 
-	acc, err := accountWithStorefront(cfg, versionsStorefront)
+	acc, err := accountWithStorefront(as, cfg, versionsStorefront)
 	if err != nil {
 		tui.Err("storefront: %v", err)
 		return

@@ -13,27 +13,44 @@ import (
 )
 
 const (
-	archX86 = 4
-	mode64  = 8
-	protAll = 7
-
-	RegRAX = 35
-	RegRCX = 38
-	RegRDI = 39
-	RegRDX = 40
-	RegRIP = 41
-	RegRSI = 43
-	RegRSP = 44
-	RegR8  = 106
-	RegR9  = 107
+	queryTimeout     = 4
+	controlCPUModel  = uint32(7 | 1<<26 | 1<<30)
+	arm64CPUModelMax = uint32(3)
 )
 
-var errEngineClosed = errors.New("unicorn engine is closed")
+const (
+	archARM64 = 2
+	modeARM   = 0
+	protAll   = 7
+
+	RegX29 = 1
+	RegLR  = 2
+	RegSP  = 4
+	RegX0  = 199
+	RegX1  = 200
+	RegX2  = 201
+	RegX3  = 202
+	RegX4  = 203
+	RegX5  = 204
+	RegX6  = 205
+	RegX7  = 206
+	RegX14 = 213
+	RegX15 = 214
+	RegX16 = 215
+	RegV0  = 228
+	RegPC  = 260
+)
+
+var (
+	errTimeout      = errors.New("unicorn emulation timed out")
+	errEngineClosed = errors.New("unicorn engine is closed")
+)
 
 type api struct {
 	version  func(*uint32, *uint32) uint32
 	open     func(int32, int32, *uintptr) int32
 	close    func(uintptr) int32
+	query    func(uintptr, int32, *uint64) int32
 	ctl      func(uintptr, uint32, uint32) int32
 	strerror func(int32) string
 	memMap   func(uintptr, uint64, uint64, uint32) int32
@@ -49,15 +66,16 @@ type api struct {
 }
 
 type Engine struct {
-	api       api
-	handle    uintptr
-	library   library
-	hooks     hookState
-	stateMu   sync.Mutex
-	active    sync.WaitGroup
-	closing   bool
-	closeDone chan struct{}
-	closeErr  error
+	memoryGuard *memoryGuard
+	api         api
+	handle      uintptr
+	library     library
+	hooks       hookState
+	stateMu     sync.Mutex
+	active      sync.WaitGroup
+	closing     bool
+	closeDone   chan struct{}
+	closeErr    error
 }
 
 func New(ctx context.Context) (*Engine, error) {
@@ -102,10 +120,19 @@ func newEngine(ctx context.Context, loadLibrary func(context.Context) (library, 
 		return nil, fmt.Errorf("unsupported Unicorn API version %d.%d", major, minor)
 	}
 
-	if err := engine.err(engine.api.open(archX86, mode64, &engine.handle)); err != nil {
+	if err := engine.err(engine.api.open(archARM64, modeARM, &engine.handle)); err != nil {
 		_ = library.close()
 
-		return nil, fmt.Errorf("create x86-64 emulator: %w", err)
+		return nil, fmt.Errorf("create arm64 emulator: %w", err)
+	}
+
+	// Select Unicorn's most capable ARM64 model. The compatibility layer handles
+	// modern instructions that this Unicorn build does not implement.
+	if err := engine.err(engine.api.ctl(engine.handle, controlCPUModel, arm64CPUModelMax)); err != nil {
+		_ = engine.api.close(engine.handle)
+		_ = library.close()
+
+		return nil, fmt.Errorf("configure arm64 CPU model: %w", err)
 	}
 
 	if err := configureEngine(engine); err != nil {
@@ -126,7 +153,22 @@ func (e *Engine) register(handle uintptr) {
 	purego.RegisterLibFunc(&e.api.version, handle, "uc_version")
 	purego.RegisterLibFunc(&e.api.open, handle, "uc_open")
 	purego.RegisterLibFunc(&e.api.close, handle, "uc_close")
-	purego.RegisterLibFunc(&e.api.ctl, handle, "uc_ctl")
+	purego.RegisterLibFunc(&e.api.query, handle, "uc_query")
+
+	// Darwin ARM64 passes C variadic arguments on the stack. Fill the six
+	// remaining integer registers so purego places uc_ctl's value there.
+	if (runtime.GOOS == "darwin" || runtime.GOOS == "ios") && runtime.GOARCH == "arm64" {
+		var control func(uintptr, uint32, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uint32) int32
+
+		purego.RegisterLibFunc(&control, handle, "uc_ctl")
+
+		e.api.ctl = func(engine uintptr, command, value uint32) int32 {
+			return control(engine, command, 0, 0, 0, 0, 0, 0, value)
+		}
+	} else {
+		purego.RegisterLibFunc(&e.api.ctl, handle, "uc_ctl")
+	}
+
 	purego.RegisterLibFunc(&e.api.strerror, handle, "uc_strerror")
 	purego.RegisterLibFunc(&e.api.memMap, handle, "uc_mem_map")
 	purego.RegisterLibFunc(&e.api.memUnmap, handle, "uc_mem_unmap")
@@ -169,6 +211,10 @@ func (e *Engine) MemRead(address, size uint64) ([]byte, error) {
 	}
 	defer done()
 
+	if err := e.checkMemory(address, size); err != nil {
+		return nil, err
+	}
+
 	data := make([]byte, size)
 	if len(data) == 0 {
 		return data, nil
@@ -190,6 +236,10 @@ func (e *Engine) MemReadInto(data []byte, address uint64) error {
 		return nil
 	}
 
+	if err := e.checkMemory(address, uint64(len(data))); err != nil {
+		return err
+	}
+
 	return e.err(e.api.memRead(handle, address, unsafe.Pointer(&data[0]), uint64(len(data))))
 }
 
@@ -204,6 +254,10 @@ func (e *Engine) MemWrite(address uint64, data []byte) error {
 		return nil
 	}
 
+	if err := e.checkMemory(address, uint64(len(data))); err != nil {
+		return err
+	}
+
 	return e.err(e.api.memWrite(handle, address, unsafe.Pointer(&data[0]), uint64(len(data))))
 }
 
@@ -215,7 +269,6 @@ func (e *Engine) RegRead(register int) (uint64, error) {
 	defer done()
 
 	var value uint64
-
 	err = e.err(e.api.regRead(handle, int32(register), unsafe.Pointer(&value)))
 
 	return value, err
@@ -232,6 +285,29 @@ func (e *Engine) RegWrite(register int, value uint64) error {
 	return e.err(e.api.regWrite(handle, int32(register), unsafe.Pointer(&value)))
 }
 
+func (e *Engine) RegRead128(register int) ([16]byte, error) {
+	handle, done, err := e.beginOperation()
+	if err != nil {
+		return [16]byte{}, err
+	}
+	defer done()
+
+	var value [16]byte
+	err = e.err(e.api.regRead(handle, int32(register), unsafe.Pointer(&value[0])))
+
+	return value, err
+}
+
+func (e *Engine) RegWrite128(register int, value [16]byte) error {
+	handle, done, err := e.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer done()
+
+	return e.err(e.api.regWrite(handle, int32(register), unsafe.Pointer(&value[0])))
+}
+
 func (e *Engine) Start(begin, end uint64) error {
 	handle, done, err := e.beginOperation()
 	if err != nil {
@@ -240,7 +316,11 @@ func (e *Engine) Start(begin, end uint64) error {
 
 	defer done()
 
-	return e.err(e.api.emuStart(handle, begin, end, 0, 0))
+	if err := e.executionError(nil); err != nil {
+		return err
+	}
+
+	return e.executionError(e.err(e.api.emuStart(handle, begin, end, 0, 0)))
 }
 
 func (e *Engine) StartBounded(begin, end uint64, timeout time.Duration, instructionLimit uint64) error {
@@ -260,7 +340,24 @@ func (e *Engine) StartBounded(begin, end uint64, timeout time.Duration, instruct
 
 	defer done()
 
-	return e.err(e.api.emuStart(handle, begin, end, microseconds, instructionLimit))
+	if err := e.executionError(nil); err != nil {
+		return err
+	}
+
+	if err := e.executionError(e.err(e.api.emuStart(handle, begin, end, microseconds, instructionLimit))); err != nil {
+		return err
+	}
+
+	var timedOut uint64
+	if err := e.err(e.api.query(handle, queryTimeout, &timedOut)); err != nil {
+		return fmt.Errorf("query Unicorn timeout: %w", err)
+	}
+
+	if timedOut != 0 {
+		return fmt.Errorf("%w after %s", errTimeout, timeout)
+	}
+
+	return nil
 }
 
 func (e *Engine) Stop() error {

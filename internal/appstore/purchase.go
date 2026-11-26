@@ -4,6 +4,10 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
+	"strings"
+
+	apphttp "github.com/londek/ipadecrypt/internal/apphttp"
 )
 
 type purchaseResult struct {
@@ -11,21 +15,50 @@ type purchaseResult struct {
 	CustomerMessage string `plist:"customerMessage,omitempty"`
 	JingleDocType   string `plist:"jingleDocType,omitempty"`
 	Status          int    `plist:"status,omitempty"`
+
+	// Dialog is the server message Apple shows instead of completing the
+	// purchase (e.g. the app is unavailable in the account's region).
+	Dialog struct {
+		Message     string `plist:"message,omitempty"`
+		Explanation string `plist:"explanation,omitempty"`
+	} `plist:"dialog,omitempty"`
 }
 
-// Purchase acquires a license for the given free app on the signed-in account.
-// Tries the App Store pricing family first, falls back to Arcade.
-func (c *Client) Purchase(acc *Account, app App) error {
-	if app.Price > 0 {
-		return ErrPaidAppNotOwned
+// failure describes a failed purchase in Apple's own wording when present.
+func (r purchaseResult) failure() error {
+	var parts []string
+
+	for _, s := range []string{r.CustomerMessage, r.Dialog.Message, r.Dialog.Explanation} {
+		if s = strings.TrimSpace(s); s != "" && !slices.Contains(parts, s) {
+			parts = append(parts, s)
+		}
 	}
 
+	if len(parts) == 0 {
+		return errors.New("purchase failed")
+	}
+
+	return errors.New(strings.Join(parts, ": "))
+}
+
+// Purchase acquires a license for the given app on the signed-in account.
+// Tries the App Store pricing family first, falls back to Arcade.
+func (c *Client) Purchase(acc *Account, app App) error {
 	g, err := guid()
 	if err != nil {
 		return err
 	}
 
-	return c.purchaseWithParams(acc, app, g, pricingAppStore)
+	if app.Price > 0 {
+		return ErrPaidAppNotOwned
+	}
+
+	err = c.purchaseWithParams(acc, app, g, pricingAppStore)
+	if errors.Is(err, ErrTemporarilyUnavailable) {
+		return c.purchaseWithParams(acc, app, g, pricingAppleArcade)
+	}
+
+	return err
 }
 
 func (c *Client) purchaseWithParams(acc *Account, app App, g, params string) error {
@@ -37,13 +70,14 @@ func (c *Client) purchaseWithParams(acc *Account, app App, g, params string) err
 	url := fmt.Sprintf("https://%s%s%s", podPrefix, storeDomain, purchasePath)
 	headers := map[string]string{
 		"Content-Type":        "application/x-apple-plist",
+		"User-Agent":          storeUserAgent,
 		"iCloud-DSID":         acc.DirectoryServicesID,
 		"X-Dsid":              acc.DirectoryServicesID,
 		"X-Apple-Store-Front": acc.StoreFront,
 		"X-Token":             acc.PasswordToken,
 	}
 
-	body, err := plistBody(map[string]any{
+	payload := map[string]any{
 		"appExtVrsId":               "0",
 		"hasAskedToFulfillPreorder": "true",
 		"buyWithoutAuthorization":   "true",
@@ -56,17 +90,22 @@ func (c *Client) purchaseWithParams(acc *Account, app App, g, params string) err
 		"pricingParameters":         params,
 		"productType":               "C",
 		"salableAdamId":             app.ID,
-	})
-	if err != nil {
-		return err
 	}
 
-	var out purchaseResult
+	client := apphttp.NewClient[purchaseResult](apphttp.Args{CookieJar: c.jar, Executor: c.backend.Client("purchase")})
 
-	res, err := c.send(http.MethodPost, url, headers, body, nil, formatXML, &out)
+	res, err := client.Send(apphttp.Request{
+		Method:         http.MethodPost,
+		URL:            url,
+		Headers:        headers,
+		Payload:        &apphttp.XMLPayload{Content: payload},
+		ResponseFormat: apphttp.ResponseFormatXML,
+	})
 	if err != nil {
 		return fmt.Errorf("purchase: %w", err)
 	}
+
+	out := res.Data
 
 	switch {
 	case out.FailureType == failureTemporarilyUnavailable:
@@ -80,14 +119,12 @@ func (c *Client) purchaseWithParams(acc *Account, app App, g, params string) err
 		return ErrPasswordTokenExpired
 	case out.FailureType == failureLicenseAlreadyExists:
 		return ErrLicenseAlreadyExists
-	case out.FailureType != "" && out.CustomerMessage != "":
-		return errors.New(out.CustomerMessage)
 	case out.FailureType != "":
-		return errors.New("purchase failed")
+		return out.failure()
 	case res.StatusCode == http.StatusInternalServerError:
 		return ErrLicenseAlreadyExists
 	case out.JingleDocType != "purchaseSuccess" || out.Status != 0:
-		return errors.New("purchase failed")
+		return out.failure()
 	}
 
 	return nil

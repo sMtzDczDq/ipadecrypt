@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	shimBase     = uint64(0x0000200000000000)
+	shimBase     = uint64(0x00007ff880000000)
 	shimCodeSize = uint64(0x0000000000080000)
 	shimSize     = uint64(0x0000000000100000)
 	shimSlotSize = uint64(16)
@@ -33,45 +33,91 @@ type freeBlock struct {
 	size    uint64
 }
 
+type xpcObject struct {
+	data        []byte
+	dataAddress uint64
+	hasData     bool
+}
+
+type shimOptions struct {
+	zeroReturnAliases []string
+	pauseRunLoop      bool
+}
+
 type shims struct {
-	engine      *unicorn.Engine
-	hook        *unicorn.Hook
-	entries     map[uint64]shimEntry
-	symbols     map[string]uint64
-	codeCursor  uint64
-	dataCursor  uint64
-	fault       error
-	coreExports map[string]uint64
-	icxs        []byte
-	icxsOffset  int
-	errno       uint64
-	heapCursor  uint64
-	allocations map[uint64]guestAllocation
-	freeBlocks  []freeBlock
-	iterator    uint32
+	engine           *unicorn.Engine
+	hook             *unicorn.Hook
+	entries          map[uint64]shimEntry
+	symbols          map[string]uint64
+	codeCursor       uint64
+	dataCursor       uint64
+	fault            error
+	coreExports      map[string]uint64
+	icxs             []byte
+	icxsOffset       int
+	errno            uint64
+	heapCursor       uint64
+	allocations      map[uint64]guestAllocation
+	freeBlocks       []freeBlock
+	iterator         uint32
+	callbackReturns  []uint64
+	xpcData          []byte
+	xpcObjects       map[uint64]*xpcObject
+	xpcNextObject    uint64
+	xpcEventHandler  uint64
+	xpcReply         []byte
+	xpcReplied       bool
+	xpcSyncReply     []byte
+	machPortCallback uint64
+	machPortContext  uint64
+	machPortInfo     uint64
+	fairPlayHandler  func([]byte, []byte, int) ([]byte, []byte, int32, error)
+	machRPCHandler   func([]byte, int) ([]byte, error)
+	machMessageReply []byte
+	adiFiles         map[string][]byte
+	adiPath          string
+	adiOffset        int
+	hostUUID         [16]byte
+	pauseRunLoop     bool
+	aesVtable        uint64
+	aesService       uint64
+	bufferVtable     uint64
 }
 
 func newShims(engine *unicorn.Engine, coreExports map[string]uint64, icxs []byte) (*shims, error) {
+	return newShimsWithOptions(engine, coreExports, icxs, shimOptions{})
+}
+
+func newShimsWithOptions(engine *unicorn.Engine, coreExports map[string]uint64, icxs []byte, options shimOptions) (*shims, error) {
 	if err := engine.MemMap(shimBase, shimSize); err != nil {
 		return nil, fmt.Errorf("map guest service area: %w", err)
 	}
 
 	s := &shims{
-		engine:      engine,
-		entries:     make(map[uint64]shimEntry),
-		symbols:     make(map[string]uint64),
-		codeCursor:  shimBase,
-		dataCursor:  shimBase + shimCodeSize,
-		coreExports: coreExports,
-		icxs:        icxs,
-		allocations: make(map[uint64]guestAllocation),
+		engine:        engine,
+		entries:       make(map[uint64]shimEntry),
+		symbols:       make(map[string]uint64),
+		codeCursor:    shimBase,
+		dataCursor:    shimBase + shimCodeSize,
+		coreExports:   coreExports,
+		icxs:          icxs,
+		allocations:   make(map[uint64]guestAllocation),
+		xpcObjects:    make(map[uint64]*xpcObject),
+		xpcNextObject: 0xffff000000000000,
+		adiFiles:      make(map[string][]byte),
+		pauseRunLoop:  options.pauseRunLoop,
 	}
+
 	if err := s.registerMemoryServices(); err != nil {
 		return nil, err
 	}
 
 	if err := s.registerPlatformServices(); err != nil {
 		return nil, err
+	}
+
+	if err := s.addAliases(options.zeroReturnAliases, s.returnZero); err != nil {
+		return nil, fmt.Errorf("register profile guest services: %w", err)
 	}
 
 	var err error
@@ -131,7 +177,7 @@ func (s *shims) addFunction(name string, handler shimHandler) (uint64, error) {
 	address := s.codeCursor
 	s.codeCursor += shimSlotSize
 
-	if err := s.engine.MemWrite(address, []byte{0xC3}); err != nil {
+	if err := s.engine.MemWrite(address, []byte{0xc0, 0x03, 0x5f, 0xd6}); err != nil {
 		return 0, fmt.Errorf("write guest service stub: %w", err)
 	}
 
@@ -192,12 +238,14 @@ func (s *shims) resetFault() {
 
 func (s *shims) argument(index int) (uint64, error) {
 	registers := [...]int{
-		unicorn.RegRDI,
-		unicorn.RegRSI,
-		unicorn.RegRDX,
-		unicorn.RegRCX,
-		unicorn.RegR8,
-		unicorn.RegR9,
+		unicorn.RegX0,
+		unicorn.RegX1,
+		unicorn.RegX2,
+		unicorn.RegX3,
+		unicorn.RegX4,
+		unicorn.RegX5,
+		unicorn.RegX6,
+		unicorn.RegX7,
 	}
 	if index >= 0 && index < len(registers) {
 		value, err := s.engine.RegRead(registers[index])
@@ -212,12 +260,12 @@ func (s *shims) argument(index int) (uint64, error) {
 		return 0, errors.New("negative guest argument index")
 	}
 
-	stack, err := s.engine.RegRead(unicorn.RegRSP)
+	stack, err := s.engine.RegRead(unicorn.RegSP)
 	if err != nil {
 		return 0, fmt.Errorf("read guest stack register: %w", err)
 	}
 
-	data, err := s.engine.MemRead(stack+8+uint64(index-len(registers))*8, 8)
+	data, err := s.engine.MemRead(stack+uint64(index-len(registers))*8, 8)
 	if err != nil {
 		return 0, fmt.Errorf("read guest stack argument: %w", err)
 	}
@@ -226,7 +274,7 @@ func (s *shims) argument(index int) (uint64, error) {
 }
 
 func (s *shims) setResult(value uint64) error {
-	if err := s.engine.RegWrite(unicorn.RegRAX, value); err != nil {
+	if err := s.engine.RegWrite(unicorn.RegX0, value); err != nil {
 		return fmt.Errorf("write guest result register: %w", err)
 	}
 

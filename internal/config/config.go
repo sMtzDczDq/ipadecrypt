@@ -17,10 +17,19 @@ type Config struct {
 	Version     int         `json:"version"`
 	Apple       Apple       `json:"apple"`
 	Device      Device      `json:"device"`
+	TestFlight  TestFlight  `json:"testFlight,omitzero"`
 	Versions    Versions    `json:"versions,omitempty"`
 	UpdateCheck UpdateCheck `json:"updateCheck,omitzero"`
 
 	path string
+}
+
+// TestFlight holds the renewable session authenticated with the Apple account.
+// No activation or device install response is persisted.
+type TestFlight struct {
+	SessionID string `json:"sessionId,omitempty"`
+	AccountID string `json:"accountId,omitempty"`
+	DeviceID  string `json:"deviceId,omitempty"`
 }
 
 type UpdateCheck struct {
@@ -41,15 +50,24 @@ type Apple struct {
 	DirectoryServicesIdentifier string `json:"directoryServicesIdentifier,omitempty"`
 	StoreFront                  string `json:"storeFront,omitempty"`
 	Pod                         string `json:"pod,omitempty"`
+
+	// StoreFrontOverride is a per-run --storefront value. It is never saved
+	// and survives SetAccount, so a mid-run re-login keeps the override.
+	StoreFrontOverride string `json:"-"`
 }
 
 func (a Apple) Account() *appstore.Account {
+	storeFront := a.StoreFront
+	if a.StoreFrontOverride != "" {
+		storeFront = a.StoreFrontOverride
+	}
+
 	return &appstore.Account{
 		Email:               a.Email,
 		Password:            a.Password,
 		PasswordToken:       a.PasswordToken,
 		DirectoryServicesID: a.DirectoryServicesIdentifier,
-		StoreFront:          a.StoreFront,
+		StoreFront:          storeFront,
 		Pod:                 a.Pod,
 	}
 }
@@ -63,13 +81,17 @@ func (a *Apple) SetAccount(acc *appstore.Account) {
 	a.Pod = acc.Pod
 }
 
+// Device describes the one-time jailbroken device used to mint the
+// per-account FairPlay credential. Minting needs root SSH. When USB is
+// set the connection is tunnelled over USB with iproxy (UDID selects the
+// device); otherwise it is a plain network SSH connection to Host:Port.
 type Device struct {
-	Host             string     `json:"host,omitempty"`
-	Port             int        `json:"port,omitempty"`
-	User             string     `json:"user,omitempty"`
-	Auth             DeviceAuth `json:"auth,omitempty"`
-	KnownHostsPath   string     `json:"knownHostsPath,omitempty"`
-	AcceptNewHostKey bool       `json:"acceptNewHostKey,omitempty"`
+	Host string     `json:"host,omitempty"`
+	Port int        `json:"port,omitempty"`
+	User string     `json:"user,omitempty"`
+	Auth DeviceAuth `json:"auth,omitempty"`
+	UDID string     `json:"udid,omitempty"`
+	USB  bool       `json:"usb,omitempty"`
 }
 
 type DeviceAuth struct {

@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/londek/ipadecrypt/internal/appstore"
 	"github.com/londek/ipadecrypt/internal/config"
@@ -25,7 +26,7 @@ func reauth(cfg *config.Config, as *appstore.Client) error {
 		return errors.New("re-auth: no stored account; run `ipadecrypt bootstrap`")
 	}
 
-	acc, err := as.Login(cfg.Apple.Email, cfg.Apple.Password, "")
+	acc, err := as.Login(cfg.Apple.Email, cfg.Apple.Password, "", nil)
 	if err != nil {
 		return fmt.Errorf("re-auth: %w", err)
 	}
@@ -60,21 +61,37 @@ func acquireLicense(cfg *config.Config, as *appstore.Client, app appstore.App) e
 }
 
 // accountWithStorefront returns the configured Apple account, overriding the
-// storefront when flag is non-empty.
-func accountWithStorefront(cfg *config.Config, flag string) (*appstore.Account, error) {
+// storefront when flag is non-empty. The override is recorded on cfg (never
+// saved), so every later cfg.Apple.Account() in this run uses it too.
+func accountWithStorefront(as *appstore.Client, cfg *config.Config, flag string) (*appstore.Account, error) {
 	acc := cfg.Apple.Account()
 	if flag == "" {
 		return acc, nil
 	}
 
-	sf, err := appstore.ResolveStorefront(flag)
+	sf, err := as.ResolveStorefront(flag)
 	if err != nil {
 		return nil, err
 	}
 
-	acc.StoreFront = sf
+	// The account storefront is "ID-lang,platform" or "ID,platform". Keep it
+	// as-is when the flag names the same ID. Otherwise swap the ID but keep the
+	// platform, which commerce requests send in X-Apple-Store-Front; the
+	// language is dropped because it may not exist in the new storefront.
+	id, platform, hasPlatform := strings.Cut(acc.StoreFront, ",")
+	id, _, _ = strings.Cut(id, "-")
 
-	return acc, nil
+	if id == sf {
+		return acc, nil
+	}
+
+	if hasPlatform {
+		sf += "," + platform
+	}
+
+	cfg.Apple.StoreFrontOverride = sf
+
+	return cfg.Apple.Account(), nil
 }
 
 // withAuth runs fn with up to `retries` attempts, recovering from the two
